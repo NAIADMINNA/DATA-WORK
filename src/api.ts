@@ -11,10 +11,98 @@ import {
 let serverGasConfiguredFlag = false;
 
 const GAS_URL_REGEX =
-  /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/;
+  /^https:\/\/script\.google\.com\/(a\/macros\/[A-Za-z0-9.-]+\/)?macros\/s\/[A-Za-z0-9_-]+\/exec(\?.*)?$/;
 
 export function isValidGasUrl(url: string): boolean {
   return GAS_URL_REGEX.test(url.trim());
+}
+
+interface GasEnvelope<T = unknown> {
+  success: boolean;
+  data?: T;
+  message?: string;
+}
+
+function diagnoseClientHtml(rawText: string): string {
+  const lower = rawText.toLowerCase();
+  if (
+    lower.includes('servicelogin') ||
+    lower.includes('accounts.google.com') ||
+    lower.includes('signin')
+  ) {
+    return 'Google Apps Script ตอบกลับเป็นหน้า Login กรุณาตั้งค่า Deploy > "Execute as" เป็น "Me (ฉัน)" และ "Who has access" เป็น "Anyone (ทุกคน)" แล้วกด Deploy เวอร์ชันใหม่';
+  }
+  if (lower.includes('script function not found: dopost')) {
+    return 'ไม่พบฟังก์ชัน doPost ใน Apps Script กรุณาวางโค้ด Code.gs ให้ครบ กดบันทึก แล้ว Deploy เวอร์ชันใหม่';
+  }
+  return 'เซิร์ฟเวอร์ตอบกลับเป็น HTML แทน JSON กรุณาตรวจสอบลิงก์ /exec และการตั้งค่าสิทธิ์ Anyone ใน Google Apps Script';
+}
+
+function safeParseJson<T>(rawText: string): GasEnvelope<T> | null {
+  try {
+    const parsed = JSON.parse(rawText.trim());
+    if (parsed && typeof parsed === 'object' && 'success' in parsed) {
+      return parsed as GasEnvelope<T>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function sendGasRequest<T>(
+  bodyPayload: Record<string, unknown>,
+  clientGasUrl?: string
+): Promise<GasEnvelope<T>> {
+  const targetUrl = (clientGasUrl ?? getGasUrl()).trim();
+
+  // 1. Try server-side proxy first (avoids CORS and supports server-level GAS_WEB_APP_URL)
+  try {
+    const proxyRes = await fetch('/api/gas', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        gasUrl: targetUrl || undefined,
+        ...bodyPayload,
+      }),
+    });
+    const proxyText = await proxyRes.text();
+    const parsedProxy = safeParseJson<T>(proxyText);
+    if (parsedProxy) {
+      return parsedProxy;
+    }
+    // If proxy returned HTML (e.g. static hosting or gateway HTML error) and we have no client URL
+    if (!targetUrl) {
+      return {
+        success: false,
+        message: diagnoseClientHtml(proxyText),
+      };
+    }
+  } catch {
+    if (!targetUrl) {
+      return {
+        success: false,
+        message: 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ /api/gas ได้ กรุณาลองใหม่อีกครั้ง',
+      };
+    }
+  }
+
+  // 2. Fallback: direct browser POST to Google Apps Script (CORS-safe text/plain)
+  const directRes = await fetch(targetUrl, {
+    method: 'POST',
+    redirect: 'follow',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(bodyPayload),
+  });
+  const directText = await directRes.text();
+  const parsedDirect = safeParseJson<T>(directText);
+  if (parsedDirect) {
+    return parsedDirect;
+  }
+  return {
+    success: false,
+    message: diagnoseClientHtml(directText),
+  };
 }
 
 function daysAgoISO(days: number): string {
@@ -89,7 +177,8 @@ export async function bootstrapGasConfig(): Promise<{
   try {
     const res = await fetch('/api/config');
     if (res.ok) {
-      const json = (await res.json()) as { serverGasConfigured?: boolean };
+      const text = await res.text();
+      const json = JSON.parse(text) as { serverGasConfigured?: boolean };
       serverGasConfiguredFlag = Boolean(json.serverGasConfigured);
     }
   } catch {
@@ -111,24 +200,19 @@ export async function testGasConnection(
   }
   if (candidate && !isValidGasUrl(candidate)) {
     throw new Error(
-      'รูปแบบ URL ไม่ถูกต้อง ต้องขึ้นต้นด้วย https://script.google.com/macros/s/ และลงท้ายด้วย /exec'
+      'รูปแบบ URL ไม่ถูกต้อง ต้องขึ้นต้นด้วย https://script.google.com/ และลงท้ายด้วย /exec'
     );
   }
 
-  const res = await fetch('/api/gas', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      gasUrl: candidate || undefined,
-      action: 'ping',
-    }),
-  });
+  const json = await sendGasRequest<{ spreadsheetName: string; time: string }>(
+    { action: 'ping' },
+    candidate
+  );
 
-  const json = await res.json();
-  if (!res.ok || !json.success) {
+  if (!json.success || !json.data) {
     throw new Error(json.message || 'ไม่สามารถเชื่อมต่อ Google Sheets ได้');
   }
-  return json.data as { spreadsheetName: string; time: string };
+  return json.data;
 }
 
 export function loadSavedSession(): Session | null {
@@ -416,19 +500,16 @@ export async function callApi<T = unknown>(
   }
 
   const clientGasUrl = getGasUrl();
-  const res = await fetch('/api/gas', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      gasUrl: clientGasUrl || undefined,
+  const json = await sendGasRequest<T>(
+    {
       action,
       token: session?.token,
       ...payload,
-    }),
-  });
+    },
+    clientGasUrl
+  );
 
-  const json = await res.json();
-  if (!res.ok || !json.success) {
+  if (!json.success) {
     if (String(json.message || '').includes('Session')) {
       throw new SessionExpiredError(json.message || 'Session หมดอายุ');
     }

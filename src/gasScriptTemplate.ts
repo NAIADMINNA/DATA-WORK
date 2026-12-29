@@ -95,6 +95,9 @@ function setupSheets() {
 
 function ensureSheetsInitialized() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) {
+    throw new Error('ไม่พบไฟล์ Google Sheet กรุณาเปิด Apps Script จากเมนู ส่วนขยาย (Extensions) > Apps Script ภายในไฟล์ Google Sheet');
+  }
 
   let userSheet = ss.getSheetByName(SHEET_USERS);
   if (!userSheet) {
